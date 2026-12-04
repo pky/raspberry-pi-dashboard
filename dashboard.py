@@ -59,6 +59,8 @@ class SensorDataThread(QThread):
                 temp = latest_metric.get('room_temperature')
                 humidity = latest_metric.get('humidity')
                 co2_ppm = latest_metric.get('co2_ppm')
+                # SHT35がシミュレーション値か（metrics.jsonに無い古いデータはFalse扱い）
+                sht35_simulation = bool(latest_metric.get('sht35_simulation', False))
                 
                 # Logic分離統一: 不快度指数計算をDataTransformationLogicに委譲
                 discomfort_result = self.data_transformation_logic.calculate_discomfort_index(temp, humidity)
@@ -83,6 +85,7 @@ class SensorDataThread(QThread):
                         'co2_level': co2_level,
                         'co2_color': co2_color,
                         'co2_message': co2_message,
+                        'sht35_simulation': sht35_simulation,
                         'timestamp': latest_metric.get('timestamp')
                     }
                 }
@@ -2129,7 +2132,13 @@ class WebExactDashboard(QMainWindow):
                     comfort_level = raw_data.get('comfort_level')
                     if discomfort_index is not None:
                         self.discomfort_value.setText(self.data_transformation_logic.format_discomfort_index(discomfort_index))
-                        self.discomfort_level.setText(comfort_level)
+                        # SHT35がシミュレーション値の場合は温湿度が実測でない旨を明示
+                        if raw_data.get('sht35_simulation'):
+                            self.discomfort_level.setText("⚠️センサー異常(推定値)")
+                            self.discomfort_level.setStyleSheet("color: #e53935;")
+                        else:
+                            self.discomfort_level.setText(comfort_level)
+                            self.discomfort_level.setStyleSheet("")
                     
                     # Logic分離統一: DataTransformationLogicでCO2フォーマット
                     if processed_data['co2'] is not None:
