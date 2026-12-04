@@ -2163,12 +2163,12 @@ class WebExactDashboard(QMainWindow):
                     if hasattr(self, 'temp_icon_label'):
                         temp_icon = self.get_sensor_icon("temperature", processed_data['temperature'])
                         self.temp_icon_label.setText(temp_icon)
-                        self.logger.info("🌡 温度アイコン更新: {processed_data['temperature']:.1f}°C →", temp_icon=temp_icon)
+                        self.logger.info(f"🌡 温度アイコン更新: {processed_data['temperature']:.1f}°C → {temp_icon}")
                     
                     if hasattr(self, 'discomfort_icon_label') and discomfort_index is not None:
                         discomfort_icon = self.get_sensor_icon("discomfort", discomfort_index)
                         self.discomfort_icon_label.setText(discomfort_icon)
-                        self.logger.info("😊 不快度アイコン更新: {discomfort_index:.1f} →", discomfort_icon=discomfort_icon)
+                        self.logger.info(f"😊 不快度アイコン更新: {discomfort_index:.1f} → {discomfort_icon}")
                     
                     # ステータス更新
                     self.status_dot.setObjectName("status_dot")
