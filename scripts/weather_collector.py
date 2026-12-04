@@ -48,12 +48,15 @@ class WeatherCollector:
         if not self.api_key:
             logger.warning("OPENWEATHERMAP_API_KEY が設定されていません。.env に設定してください。")
         
-        # 5-Day Forecast API URL
-        self.forecast_api_url = (
-            f"http://api.openweathermap.org/data/2.5/forecast"
-            f"?lat={self.latitude}&lon={self.longitude}"
-            f"&appid={self.api_key}&units=metric&lang=ja"
-        )
+        # 5-Day Forecast API（API キーを URL 文字列に埋め込まず params で渡す）
+        self.forecast_api_url = "http://api.openweathermap.org/data/2.5/forecast"
+        self.forecast_params = {
+            'lat': self.latitude,
+            'lon': self.longitude,
+            'appid': self.api_key,
+            'units': 'metric',
+            'lang': 'ja',
+        }
         
         # 出力ディレクトリ作成
         os.makedirs(os.path.dirname(self.output_file), exist_ok=True)
@@ -151,11 +154,21 @@ class WeatherCollector:
         # Fallback icons
         return '\uf02e' if is_night else '\uf00d'  # night-clear / day-sunny
     
+    def _mask_api_key(self, text: str) -> str:
+        """文字列中の API キーを伏せる（requests の例外メッセージは URL を含むため）"""
+        if self.api_key:
+            return text.replace(self.api_key, '***')
+        return text
+
     def _fetch_forecast_data(self) -> Optional[Dict[str, Any]]:
         """5-Day Forecast APIからデータ取得"""
         try:
-            logger.info(f"5-Day Forecast API呼び出し開始: {self.forecast_api_url}")
-            response = requests.get(self.forecast_api_url, timeout=10)
+            logger.info(
+                f"5-Day Forecast API呼び出し開始: lat={self.latitude}, lon={self.longitude}"
+            )
+            response = requests.get(
+                self.forecast_api_url, params=self.forecast_params, timeout=10
+            )
             response.raise_for_status()
             
             data = response.json()
@@ -163,7 +176,7 @@ class WeatherCollector:
             return data
             
         except requests.exceptions.RequestException as e:
-            logger.error(f"API呼び出しエラー: {e}")
+            logger.error(f"API呼び出しエラー: {self._mask_api_key(str(e))}")
             return None
         except json.JSONDecodeError as e:
             logger.error(f"JSON解析エラー: {e}")
