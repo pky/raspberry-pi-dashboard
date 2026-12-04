@@ -30,9 +30,16 @@ class WeatherLogic:
         # Cache settings
         self.cache_duration = 300  # 5 minutes
         
-        # OpenWeatherMap API endpoints
-        self.current_api_url = f"http://api.openweathermap.org/data/2.5/weather?lat={self.latitude}&lon={self.longitude}&appid={self.api_key}&units=metric&lang=ja"
-        self.forecast_api_url = f"http://api.openweathermap.org/data/2.5/forecast?lat={self.latitude}&lon={self.longitude}&appid={self.api_key}&units=metric&lang=ja"
+        # OpenWeatherMap API endpoints（API キーを URL 文字列に埋め込まず params で渡す）
+        self.current_api_url = "http://api.openweathermap.org/data/2.5/weather"
+        self.forecast_api_url = "http://api.openweathermap.org/data/2.5/forecast"
+        self.api_params = {
+            'lat': self.latitude,
+            'lon': self.longitude,
+            'appid': self.api_key,
+            'units': 'metric',
+            'lang': 'ja',
+        }
         
         # Create cache directory if it doesn't exist
         os.makedirs(os.path.dirname(self.cache_file), exist_ok=True)
@@ -302,6 +309,12 @@ class WeatherLogic:
             'rain_probability': round(rain_prob)
         }
     
+    def _mask_api_key(self, text: str) -> str:
+        """文字列中の API キーを伏せる（requests の例外メッセージは URL を含むため）"""
+        if self.api_key:
+            return text.replace(self.api_key, '***')
+        return text
+
     def get_weather_data(self) -> Dict[str, Any]:
         """天気データを取得（キャッシュまたはAPI）"""
         
@@ -314,12 +327,16 @@ class WeatherLogic:
             logger.info("OpenWeatherMap APIからデータを取得中...")
             
             # Current weather
-            current_response = requests.get(self.current_api_url, timeout=10)
+            current_response = requests.get(
+                self.current_api_url, params=self.api_params, timeout=10
+            )
             current_response.raise_for_status()
             current_data = current_response.json()
             
             # 5-day forecast
-            forecast_response = requests.get(self.forecast_api_url, timeout=10)
+            forecast_response = requests.get(
+                self.forecast_api_url, params=self.api_params, timeout=10
+            )
             forecast_response.raise_for_status()
             forecast_data = forecast_response.json()
             
@@ -411,10 +428,10 @@ class WeatherLogic:
             return weather_data
             
         except requests.RequestException as e:
-            logger.error(f"API呼び出しエラー: {e}")
+            logger.error(f"API呼び出しエラー: {self._mask_api_key(str(e))}")
             return self._get_fallback_data()
         except Exception as e:
-            logger.error(f"予期しないエラー: {e}")
+            logger.error(f"予期しないエラー: {self._mask_api_key(str(e))}")
             return self._get_fallback_data()
     
     def get_display_data(self) -> Dict[str, Any]:
