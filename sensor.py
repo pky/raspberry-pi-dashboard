@@ -11,7 +11,7 @@ from typing import Optional, Dict, Any, List
 import statistics
 
 try:
-    import lgpio
+    import lgpio  # noqa: F401  # 存在判定用（Pi5のGPIO可用性）
     import board
     import adafruit_sht31d  # SHT35 library (same as SHT31D)
     GPIO_AVAILABLE = True
@@ -19,7 +19,7 @@ try:
 except ImportError as e:
     try:
         # Try alternative GPIO library for Raspberry Pi 5
-        import RPi.GPIO as GPIO
+        import RPi.GPIO as GPIO  # noqa: F401  # フォールバック存在判定用
         GPIO_AVAILABLE = True
         SHT35_AVAILABLE = False  # Use RPi.GPIO with manual implementation
         logging.warning(f"Using RPi.GPIO fallback for Pi 5: {e}")
@@ -30,7 +30,8 @@ except ImportError as e:
         logging.warning(f"SHT35 libraries not available: {e}. Running in simulation mode.")
 
 from config import get_config
-from mhz19e import MHZ19E  # MH-Z19E対応維持（現在はSCD30使用中）
+from mhz19e import MHZ19E  # CO2はMH-Z19E(UART)を使用
+from scd41 import SCD41Sensor  # SHT35故障時の温湿度フォールバック(I2C 0x62)
 # from co2_logger import CO2Logger  # SQLite不使用のため削除
 # temperature_humidity_logger削除: 中間JSONファイル不要
 from gpio_cleanup_manager import get_gpio_manager
@@ -85,6 +86,11 @@ class SmartAveragingSensor:
         # CO2センサーの初期化
         self.co2_sensor = MHZ19E()
         # self.co2_logger = CO2Logger()  # SQLite不使用のため削除
+
+        # SCD41（温湿度フォールバック用）の初期化。未接続でも例外は投げない
+        self.scd41 = SCD41Sensor()
+        # 直近の温湿度取得元: 'sht35' | 'scd41' | 'simulation'
+        self._last_temp_humidity_source = None
         
         # GPIO プロセス管理の初期化
         self.gpio_manager = get_gpio_manager()
@@ -572,9 +578,14 @@ class SmartAveragingSensor:
         Requirements: 2.1, 2.2 - Temperature and humidity data acquisition
         """
         if not SHT35_AVAILABLE or self.sensor is None:
+            # SHT35が使えない → SCD41で温湿度を代替取得
+            scd = self._read_scd41_fallback()
+            if scd is not None:
+                return scd
             logger.info("Using simulation mode for SHT35 sensor")
+            self._last_temp_humidity_source = 'simulation'
             return self._get_simulated_data()
-        
+
         # 実際のセンサーからデータを読み取り
         for attempt in range(self.max_retries):
             try:
@@ -600,6 +611,7 @@ class SmartAveragingSensor:
                         except Exception as e:
                             logger.debug(f"GPIO cleanup warning: {e}")
                         
+                        self._last_temp_humidity_source = 'sht35'
                         return {
                             'temperature': round(temperature, 1),
                             'humidity': round(humidity, 1)
@@ -624,8 +636,27 @@ class SmartAveragingSensor:
                 time.sleep(self.retry_delay)
         
         logger.error(f"Failed to read SHT35 sensor after {self.max_retries} attempts")
+        # SHT35が読めなかった → SCD41で温湿度を代替取得
+        scd = self._read_scd41_fallback()
+        if scd is not None:
+            return scd
         return None
-    
+
+    def _read_scd41_fallback(self) -> Optional[Dict[str, float]]:
+        """
+        SHT35が読めない時に SCD41 から温湿度を取得する。
+        取得できれば取得元を 'scd41' に設定して返す。未接続・失敗時は None。
+        CO2は扱わない（CO2は MH-Z19E 担当）。
+        """
+        if getattr(self, 'scd41', None) is None or not self.scd41.available:
+            return None
+        data = self.scd41.read()
+        if data is None:
+            return None
+        logger.info(f"SCD41フォールバック使用: T={data['temperature']}°C, H={data['humidity']}% (SHT35代替)")
+        self._last_temp_humidity_source = 'scd41'
+        return {'temperature': data['temperature'], 'humidity': data['humidity']}
+
     def _validate_readings(self, temperature: float, humidity: float) -> bool:
         """
         Validate sensor readings
@@ -690,10 +721,11 @@ class SmartAveragingSensor:
         """
         for attempt in range(max_retries + 1):
             sensor_reading = self.read_sensor()
-            
-            # シミュレーションモード検出（SHT35_AVAILABLEがFalseまたはsensorがNone）
-            is_simulation = not SHT35_AVAILABLE or self.sensor is None
-            
+
+            # シミュレーション検出は取得元で判定（SHT35もSCD41もダメだった時のみTrue）
+            # SCD41フォールバックが実データを返した場合はリトライしない
+            is_simulation = (self._last_temp_humidity_source == 'simulation')
+
             if not retry_on_simulation or not is_simulation:
                 # リトライ無効 または 実測値取得成功
                 return sensor_reading
@@ -703,7 +735,7 @@ class SmartAveragingSensor:
                 logger.warning(f"SHT35シミュレーション検出 - リトライ {attempt + 1}/{max_retries} (待機: {wait_time}s)")
                 time.sleep(wait_time)
             else:
-                logger.info(f"SHT35: シミュレーション値で継続 - ハードウェア問題の可能性")
+                logger.info("SHT35: シミュレーション値で継続 - ハードウェア問題の可能性")
         
         return sensor_reading
     
@@ -733,7 +765,7 @@ class SmartAveragingSensor:
                 logger.warning(f"CO2シミュレーション検出 - リトライ {attempt + 1}/{max_retries}: {co2_data['co2_ppm']}ppm (待機: {wait_time}s)")
                 time.sleep(wait_time)
             else:
-                logger.info(f"CO2: シミュレーション値で継続 - ハードウェア問題の可能性")
+                logger.info("CO2: シミュレーション値で継続 - ハードウェア問題の可能性")
         
         return co2_data
     
@@ -754,8 +786,8 @@ class SmartAveragingSensor:
         else:
             sensor_reading = self.read_sensor()
         
-        # 実測値が取得できた場合（シミュレーションでない場合）
-        is_simulation = not SHT35_AVAILABLE or self.sensor is None
+        # 実測値が取得できた場合（シミュレーションでない場合＝SHT35またはSCD41実測）
+        is_simulation = (self._last_temp_humidity_source == 'simulation')
         if sensor_reading is not None and not is_simulation:
             # 異常値検出（急激な変化チェック）
             if self._is_sht35_value_reasonable(sensor_reading):
@@ -910,76 +942,6 @@ class SmartAveragingSensor:
             return "不快"
         else:
             return "極めて不快"
-    
-        """
-        Get complete sensor data including temperature, humidity, discomfort index, and CO2
-        
-        Args:
-            enable_logging (bool): SQLite/JSONログに記録するか（デフォルト: True）
-                                  Falseの場合はAPIアクセス用で記録しない
-            retry_on_simulation (bool): シミュレーション値検出時にリトライするか（デフォルト: True）
-            max_retries (int): シミュレーション検出時の最大リトライ回数（デフォルト: 2）
-        
-        Returns:
-            Dict: Complete sensor data
-            
-        Requirements: 2.1, 2.2, 2.3, 7.1 - Complete sensor data acquisition
-        """
-        # SHT35センサーデータ取得（キャッシュフォールバック付き）
-        sensor_reading = self._get_sensor_data_with_cache(retry_on_simulation, max_retries)
-        
-        if sensor_reading is None:
-            # SHT35エラー時のデフォルト値
-            temperature = None
-            humidity = None
-            discomfort_index = None
-            comfort_level = None
-            sht35_error = 'Failed to read SHT35 sensor data'
-        else:
-            temperature = sensor_reading['temperature']
-            humidity = sensor_reading['humidity']
-            discomfort_index = self.calculate_discomfort_index(temperature, humidity)
-            comfort_level = self.get_comfort_level(discomfort_index)
-            sht35_error = None
-        
-        # CO2センサーデータ取得（キャッシュフォールバック付き・SHT35とは独立）
-        co2_data = self._get_co2_data_with_cache(retry_on_simulation, max_retries)
-        
-        # ログ記録（enable_logging=Trueの場合のみ）
-        if enable_logging:
-            # CO2データのSQLiteログ記録を削除（JSONログ使用に統一）
-            # 削除: self.co2_logger.log_co2_data() - SQLite不使用
-            logger.debug("CO2データ記録: metrics.json統合システムにより不要")
-            
-            # 温度・湿度データをログに記録
-            # 温度・湿度ログ記録削除: monitoring_collector.pyが直接取得
-            logger.debug(f"温度・湿度データ生成完了: T={temperature}°C, H={humidity}%")
-        else:
-            logger.debug(f"API専用モード: ログ記録スキップ (T={temperature}°C, H={humidity}%, CO2={co2_data['co2_ppm']}ppm)")
-        
-        # SHT35シミュレーション状態を判定
-        sht35_simulation = not SHT35_AVAILABLE or self.sensor is None or temperature is None or humidity is None
-
-        # 統合データ返却
-        return {
-            'status': 'success' if sht35_error is None else 'partial',
-            'timestamp': datetime.now().isoformat(),
-            'temperature': temperature,
-            'humidity': humidity,
-            'discomfort_index': discomfort_index,
-            'comfort_level': comfort_level,
-            'co2_ppm': co2_data['co2_ppm'],
-            'co2_level': co2_data['co2_level'],
-            'co2_color': co2_data['co2_color'],
-            'co2_message': co2_data['co2_message'],
-            'co2_icon': co2_data['co2_icon'],
-            'co2_simulation': co2_data['simulation'],
-            'co2_from_cache': co2_data.get('from_cache', False),  # キャッシュ使用フラグ
-            'sht35_simulation': sht35_simulation,
-            'sensor_types': ['SHT35', 'MH-Z19E'],
-            'location': '室内',
-            'error': sht35_error
-        }
     
     def get_co2_history(self, hours: int = 24) -> list:
         """履歴データは metrics.json から取得してください"""
@@ -1146,8 +1108,10 @@ class SHT35Sensor(SmartAveragingSensor):
         else:
             logger.debug(f"API専用モード: ログ記録スキップ (T={temperature}°C, H={humidity}%, CO2={co2_data['co2_ppm']}ppm)")
         
-        # SHT35シミュレーション状態を判定
-        sht35_simulation = not SHT35_AVAILABLE or self.sensor is None or temperature is None or humidity is None
+        # 温湿度の取得元とシミュレーション状態を判定
+        # simulation = SHT35もSCD41も読めず乱数値になっている状態
+        temp_humidity_source = self._last_temp_humidity_source or 'simulation'
+        sht35_simulation = (temp_humidity_source == 'simulation') or temperature is None or humidity is None
 
         # 結果返却（既存のフォーマット + スマート平均情報）
         result = {
@@ -1165,6 +1129,7 @@ class SHT35Sensor(SmartAveragingSensor):
             'co2_simulation': co2_data['simulation'],
             'co2_from_cache': co2_data.get('from_cache', False),
             'sht35_simulation': sht35_simulation,
+            'temp_humidity_source': temp_humidity_source,  # sht35 | scd41 | simulation
             'sensor_types': ['SHT35', 'MH-Z19E'],
             'location': '室内',
             'error': sht35_error

@@ -13,7 +13,6 @@
 import json
 import os
 import sys
-import logging
 from datetime import datetime, timedelta
 
 # プロジェクトルートをパスに追加してlogging_systemをインポート
@@ -69,7 +68,6 @@ def collect_backup_status():
     
     try:
         # BackupManagerからメタデータ取得
-        import tempfile
         backup_metadata_paths = [
             "/tmp/test_backups/backup_metadata.json",  # テスト環境
             str(Path.home() / "backups" / "backup_metadata.json"),
@@ -195,6 +193,11 @@ def collect_current_data():
         verification_level = "normal"
         processing_time = 0.0
         smart_averaging_used = False
+        # SHT35がシミュレーション値かどうか（実測値取得に成功した場合のみFalse）
+        # デフォルトTrue: 実測が確認できない限り「実測ではない」とみなすfail-safe
+        sht35_simulation = True
+        # 温湿度の取得元: sht35 | scd41 | simulation
+        temp_humidity_source = 'simulation'
         
         # CO2データを直接センサーから取得（実測値保証・強制設定）
         try:
@@ -218,7 +221,7 @@ def collect_current_data():
                 co2_ppm = co2_sensor_data.get('co2_ppm', 0)
                 logger.info(f" ✅ CO2実測値取得成功: {co2_ppm}ppm (確認済み実測値)")
             else:
-                logger.warning(f" CO2センサー実測値取得失敗、ログからフォールバック試行")
+                logger.warning(" CO2センサー実測値取得失敗、ログからフォールバック試行")
                 # フォールバック: ログファイルから取得
                 today = datetime.now().strftime('%Y-%m-%d')
                 co2_log_path = project_root / 'logs' / f'co2_data_{today}.json'
@@ -253,7 +256,10 @@ def collect_current_data():
             if not sensor_data.get('error'):
                 room_temp = sensor_data.get('temperature', 0) or 0
                 humidity = sensor_data.get('humidity', 0) or 0
-                
+                # SHT35がI2Cで実際に読めたか（Falseなら実測値）
+                sht35_simulation = bool(sensor_data.get('sht35_simulation', True))
+                temp_humidity_source = sensor_data.get('temp_humidity_source', 'simulation')
+
                 # Smart Averaging品質情報を収集・ログに記録
                 if sensor_data.get('smart_averaging_used'):
                     smart_averaging_used = True
@@ -299,7 +305,19 @@ def collect_current_data():
             logger.warning(f" CO2データ取得失敗 - シミュレーション値使用: {co2_ppm}ppm")
         
         logger.info(f" 最終データ確認 - 温度: {room_temp}°C, 湿度: {humidity}%, CO2: {co2_ppm}ppm")
-        
+
+        # 温湿度の取得元に応じてログ出力（無言のシミュレーション化を防止）
+        if temp_humidity_source == 'scd41':
+            logger.warning(
+                " ⚠️ SHT35が読めないため SCD41(0x62) で温湿度を代替取得中。"
+                "CO2は通常通り MH-Z19E。SHT35(0x44)の接続を確認してください"
+            )
+        elif sht35_simulation:
+            logger.warning(
+                " ⚠️ 温湿度センサー異常: SHT35もSCD41も読めずシミュレーション値を使用中。"
+                "温度・湿度は参考値です（I2C 0x44/0x62 の接続を確認してください）"
+            )
+
         data_point = {
             "timestamp": timestamp.isoformat(),
             "cpu_percent": round(system_data.get('cpu_percent', 0), 1),
@@ -320,6 +338,10 @@ def collect_current_data():
             "verification_level": verification_level,
             "processing_time": round(processing_time, 2),
             "smart_averaging_used": smart_averaging_used,
+            # SHT35がシミュレーション値か（Trueなら温湿度は実測ではない）
+            "sht35_simulation": sht35_simulation,
+            # 温湿度の取得元（sht35 | scd41 | simulation）
+            "temp_humidity_source": temp_humidity_source,
             # T3.3 バックアップシステム監視情報
             "backup_system_available": backup_status.get('backup_system_available', False),
             "backup_total_count": backup_status.get('total_backups', 0),
@@ -347,7 +369,7 @@ def should_collect_data(json_path, interval_minutes=5):
             data = json.load(f)
             
         if not data.get('metrics') or len(data['metrics']) == 0:
-            logger.info(f" 初回データ収集実行")
+            logger.info(" 初回データ収集実行")
             return True
             
         # 最新データのタイムスタンプを確認
@@ -366,7 +388,7 @@ def should_collect_data(json_path, interval_minutes=5):
         return True
         
     except (FileNotFoundError, json.JSONDecodeError):
-        logger.info(f" 新規ファイル - データ収集実行")
+        logger.info(" 新規ファイル - データ収集実行")
         return True
     except Exception as e:
         logger.warning(f" タイミング判定エラー - データ収集実行: {e}")
@@ -441,7 +463,7 @@ def atomic_write_json(data, json_path):
 
 def main():
     """メイン処理（5分間隔制御付き）"""
-    logger.info(f"シンプル監視データ収集開始")
+    logger.info("シンプル監視データ収集開始")
     
     # JSON出力パス設定
     json_path = json_output_root / 'static' / 'data' / 'metrics.json'
